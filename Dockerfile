@@ -1,0 +1,134 @@
+FROM python:3.12-slim AS builder
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
+
+WORKDIR /build
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        git \
+        git-lfs \
+        ca-certificates \
+        build-essential \
+    && git lfs install --system \
+    && rm -rf /var/lib/apt/lists/*
+
+ARG UPSTREAM_REPOSITORY=https://github.com/Wilson959/DL
+ARG UPSTREAM_BRANCH=main
+ARG UPSTREAM_COMMIT=e82d203
+
+RUN mkdir -p /app/vendor /app/data/source \
+    && git clone --branch "${UPSTREAM_BRANCH}" "${UPSTREAM_REPOSITORY}" /app/vendor/DL \
+    && cd /app/vendor/DL \
+    && if [ -n "${UPSTREAM_COMMIT}" ]; then git checkout "${UPSTREAM_COMMIT}"; fi \
+    && git lfs pull \
+    && COMMIT_HASH="$(git rev-parse HEAD)" \
+    && INSTALLED_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    && echo "${COMMIT_HASH}" > /app/data/source/commit.txt \
+    && printf "repo=%s\nbranch=%s\ncommit=%s\ninstalled_utc=%s\n" \
+        "${UPSTREAM_REPOSITORY}" "${UPSTREAM_BRANCH}" "${COMMIT_HASH}" "${INSTALLED_UTC}" \
+        > /app/data/source/diagnostics.txt \
+    && python - <<'PY'
+import json
+from pathlib import Path
+
+src = Path("/app/vendor/DL")
+expected_dirs = ["Tools", "assets", "binaries", "example_configs", "fuckdl", "scripts"]
+expected_files = [
+    ".gitattributes",
+    "How.to.use.txt",
+    "README.md",
+    "pyproject.toml",
+    "help.bat",
+    "install.bat",
+]
+
+bat_scripts = sorted(p.name for p in src.glob("*.bat"))
+service_scripts = [
+    name for name in bat_scripts if name.startswith("download.") and name.endswith(".bat")
+]
+services = [
+    name[len("download.") : -len(".bat")].lower() for name in service_scripts
+]
+
+pyproject = src / "pyproject.toml"
+if pyproject.is_file():
+    Path("/app/data/source/upstream_pyproject.toml").write_text(
+        pyproject.read_text(encoding="utf-8", errors="ignore"), encoding="utf-8"
+    )
+
+missing_dirs = [d for d in expected_dirs if not (src / d).is_dir()]
+missing_files = [f for f in expected_files if not (src / f).is_file()]
+
+report = {
+    "repository": "https://github.com/Wilson959/DL",
+    "commit": (src / "commit.txt").read_text(encoding="utf-8").strip()
+    if (src / "commit.txt").is_file()
+    else Path("/app/data/source/commit.txt").read_text(encoding="utf-8").strip(),
+    "installed_utc": INSTALLED_UTC if "INSTALLED_UTC" in locals() else "",
+    "missing_dirs": missing_dirs,
+    "missing_files": missing_files,
+    "windows_only_artifacts": {
+        "bat_script_count": len(bat_scripts),
+        "has_binaries_dir": (src / "binaries").is_dir(),
+        "has_tools_dir": (src / "Tools").is_dir(),
+    },
+    "upstream_service_count": len(services),
+    "upstream_services": services,
+    "linux_compatibility": "incompatible_bat_binaries_requires_python_adapter_check",
+}
+Path("/app/data/source/report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+PY
+
+COPY requirements.txt /build/requirements.txt
+RUN python -m pip install --upgrade pip \
+    && pip install --prefix=/install -r /build/requirements.txt
+
+
+FROM python:3.12-slim AS runtime
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    DATA_DIR=/app/data \
+    SOURCE_DIR=/app/vendor/DL \
+    UPSTREAM_COMMIT=e82d203 \
+    CBGRAM_RUST_CORE=1 \
+    CBGRAM_UVLOOP=0 \
+    CBCRYPTO_DEBUG=0 \
+    RENDER_REGION=singapore
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ffmpeg \
+        git \
+        git-lfs \
+        ca-certificates \
+    && git lfs install --system \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /install /usr/local
+COPY --from=builder /app/vendor/DL /app/vendor/DL
+COPY --from=builder /app/data/source /app/data/source
+
+RUN mkdir -p \
+        /app/data/sessions \
+        /app/data/database \
+        /app/data/cookies/crunchyroll \
+        /app/data/cookies/primevideo \
+        /app/data/downloads \
+        /app/data/uploads \
+        /app/data/thumbnails \
+        /app/data/temp \
+        /app/data/logs \
+        /app/data/backups \
+    && chmod 700 \
+        /app/data/cookies \
+        /app/data/cookies/crunchyroll \
+        /app/data/cookies/primevideo \
+        /app/data/sessions
+
+COPY bot.py /app/bot.py
+
+CMD ["python", "/app/bot.py"]
