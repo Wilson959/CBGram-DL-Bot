@@ -82,7 +82,7 @@ PY
 
 COPY requirements.txt /build/requirements.txt
 RUN python -m pip install --upgrade pip \
-    && pip install --prefix=/install -r /build/requirements.txt
+    && pip install --no-cache-dir --force-reinstall --prefix=/install -r /build/requirements.txt
 
 
 FROM python:3.12-slim AS runtime
@@ -116,6 +116,7 @@ RUN mkdir -p \
         /app/data/database \
         /app/data/cookies/crunchyroll \
         /app/data/cookies/primevideo \
+        /app/data/cookies/primevideo/zip_extracted \
         /app/data/downloads \
         /app/data/uploads \
         /app/data/thumbnails \
@@ -129,6 +130,7 @@ RUN mkdir -p \
         /app/data/sessions
 
 COPY bot.py /app/bot.py
-RUN python -m py_compile /app/bot.py
+RUN python -m py_compile /app/bot.py \
+    && python -c "import requests, cbgram; print('deps_ok:', requests.__version__)"
 
 CMD ["python", "/app/bot.py"]
