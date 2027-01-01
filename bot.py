@@ -22,24 +22,14 @@ LOGGER = logging.getLogger("cbgram_dl_bot")
 NETSCAPE_HEADER_PREFIX = "# Netscape HTTP Cookie File"
 COOKIE_PROVIDERS = ("default", "crunchyroll", "primevideo")
 
-MAIN_MENU_LABELS = [
-    "📥 Download Media",
-    "🍿 Crunchyroll",
-    "🎬 Prime Video",
-    "🍪 Cookie Manager",
-    "⚙️ Settings",
-    "📊 Statistics",
-    "🖥️ Server Status",
-    "❓ Help",
-]
-
-ADMIN_MENU_LABELS = [
-    "Cookie Manager",
-    "Storage Manager",
-    "Source Manager",
-    "Resource Monitor",
-    "Task Manager",
-    "Restart Service",
+BOT_COMMANDS: list[tuple[str, str]] = [
+    ("start", "Open welcome message & main menu"),
+    ("menu", "Display main inline menu"),
+    ("cookies", "Admin: open Cookie Manager"),
+    ("source", "Admin: view upstream source report"),
+    ("source_status", "Admin: check /app/vendor/DL status"),
+    ("status", "Server & Singapore network monitor"),
+    ("help", "Show usage & command list"),
 ]
 
 UPSTREAM_SERVICES_E82D203: tuple[str, ...] = (
@@ -423,52 +413,6 @@ def audit_upstream_tree(source_dir: Path) -> dict[str, Any]:
     }
 
 
-def render_progress_bar(percentage: float, width: int = 12) -> str:
-    clamped = max(0.0, min(100.0, percentage))
-    filled = int((clamped / 100.0) * width)
-    return "█" * filled + "░" * (width - filled)
-
-
-def format_progress_block(
-    *,
-    mode: str,
-    percentage: float,
-    transferred_bytes: int,
-    total_bytes: int,
-    speed_bps: float,
-    eta_seconds: float | None,
-    provider: str | None = None,
-    title: str | None = None,
-    quality: str | None = None,
-) -> str:
-    bar = render_progress_bar(percentage)
-    eta_str = (
-        f"{int(eta_seconds)}s" if eta_seconds is not None and eta_seconds >= 0 else "n/a"
-    )
-    speed_mb = speed_bps / (1024 * 1024)
-    done_mb = transferred_bytes / (1024 * 1024)
-    total_mb = total_bytes / (1024 * 1024)
-    if mode == "download":
-        header = (
-            f"📥 DOWNLOADING\n"
-            f"Provider: {provider or 'upstream'}\n"
-            f"Title: {title or 'media'}\n"
-            f"Quality: {quality or 'auto'}\n\n"
-        )
-        done_line = f"Downloaded: {done_mb:.1f} MiB"
-    else:
-        header = "⚡ CBGRAM MTProto UPLOAD\n\n"
-        done_line = f"Uploaded: {done_mb:.1f} MiB"
-    return (
-        f"{header}"
-        f"{bar}Progress: {percentage:.1f}%\n"
-        f"{done_line}\n"
-        f"Total: {total_mb:.1f} MiB\n"
-        f"Speed: {speed_mb:.2f} MiB/s\n"
-        f"ETA: {eta_str}"
-    )
-
-
 def run_cmd_version(args: list[str]) -> str:
     try:
         proc = subprocess.run(
@@ -649,6 +593,75 @@ async def run_network_monitor() -> tuple[str, bool]:
     return report, tg_ok
 
 
+def build_welcome_text(cfg: BotConfig) -> str:
+    commit = get_upstream_commit(cfg.source_dir)
+    return (
+        "⚡ <b>CBGRAM × CBCRYPTO — DL SOURCE ENGINE</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"🖥️ <b>Region:</b> <code>{cfg.render_region}</code>\n"
+        f"📦 <b>Upstream Commit:</b> <code>{commit}</code>\n"
+        f"📁 <b>Source Dir:</b> <code>{cfg.source_dir}</code>\n\n"
+        "Use the buttons below to navigate, or send a supported media URL."
+    )
+
+
+def build_main_menu_markup() -> Any:
+    try:
+        from cbgram.types import InlineKeyboardButton, InlineKeyboardMarkup  # type: ignore
+
+        return InlineKeyboardMarkup(
+            [
+                [InlineKeyboardButton("📥 Download Media", callback_data="menu:download")],
+                [
+                    InlineKeyboardButton("🍿 Crunchyroll", callback_data="menu:crunchyroll"),
+                    InlineKeyboardButton("🎬 Prime Video", callback_data="menu:primevideo"),
+                ],
+                [
+                    InlineKeyboardButton("🍪 Cookie Manager", callback_data="menu:cookies"),
+                    InlineKeyboardButton("📦 Source Status", callback_data="menu:source"),
+                ],
+                [
+                    InlineKeyboardButton("🖥️ Server Status", callback_data="menu:status"),
+                    InlineKeyboardButton("❓ Help", callback_data="menu:help"),
+                ],
+            ]
+        )
+    except Exception:
+        return None
+
+
+def build_cookie_menu_markup() -> Any:
+    try:
+        from cbgram.types import InlineKeyboardButton, InlineKeyboardMarkup  # type: ignore
+
+        return InlineKeyboardMarkup(
+            [
+                [InlineKeyboardButton("📊 View Cookie Status", callback_data="cookie:status")],
+                [InlineKeyboardButton("🗑️ Delete Default Cookie", callback_data="cookie:del:default")],
+                [
+                    InlineKeyboardButton("🗑️ Del Crunchyroll", callback_data="cookie:del:crunchyroll"),
+                    InlineKeyboardButton("🗑️ Del PrimeVideo", callback_data="cookie:del:primevideo"),
+                ],
+                [InlineKeyboardButton("⬅️ Back", callback_data="menu:main")],
+            ]
+        )
+    except Exception:
+        return None
+
+
+def format_cookie_status_text(cfg: BotConfig) -> str:
+    summary = cookie_status_summary(cfg)
+    lines = ["🍪 <b>COOKIE MANAGER</b>", "━━━━━━━━━━━━━━━━━━━━"]
+    for provider, info in summary.items():
+        mark = "✅" if info["valid"] else ("⚠️" if info["present"] else "❌")
+        lines.append(
+            f"{mark} <b>{provider}</b>: {info['detail']} "
+            f"(<code>{info['size_bytes']} B</code>, sha256=<code>{info['sha256_prefix']}</code>)"
+        )
+    lines.append("\nAdmins: send a Netscape <code>.txt</code> cookie file to install/replace.")
+    return "\n".join(lines)
+
+
 class CBGramDLWorker:
     def __init__(self, cfg: BotConfig) -> None:
         self.cfg = cfg
@@ -659,7 +672,6 @@ class CBGramDLWorker:
         self.client: Any = None
 
     def _build_client(self) -> Any:
-        # Verify installed cbgram.Client signature before production use.
         import cbgram  # type: ignore
 
         client_cls = getattr(cbgram, "Client", None)
@@ -676,6 +688,155 @@ class CBGramDLWorker:
         if self.cfg.session_string:
             kwargs["session_string"] = self.cfg.session_string
         return client_cls(**kwargs)
+
+    def _is_admin(self, user_id: int | None) -> bool:
+        return user_id is not None and user_id in self.cfg.admin_ids
+
+    async def _register_bot_commands(self) -> None:
+        if self.client is None or not hasattr(self.client, "set_bot_commands"):
+            LOGGER.warning("cbgram client does not expose set_bot_commands(); skipping auto-menu.")
+            return
+        try:
+            from cbgram.types import BotCommand  # type: ignore
+
+            commands = [BotCommand(cmd, desc) for cmd, desc in BOT_COMMANDS]
+            await self.client.set_bot_commands(commands)
+            LOGGER.info("Registered %d Telegram bot commands automatically.", len(commands))
+        except Exception as exc:
+            LOGGER.warning("Could not register bot commands automatically: %s", exc)
+
+    def _register_handlers(self) -> None:
+        if self.client is None:
+            return
+        cfg = self.cfg
+        from cbgram import filters  # type: ignore
+
+        @self.client.on_message(filters.command(["start", "menu"]))
+        async def _handle_start(_client: Any, message: Any) -> None:
+            await message.reply_text(
+                build_welcome_text(cfg),
+                reply_markup=build_main_menu_markup(),
+            )
+
+        @self.client.on_message(filters.command("help"))
+        async def _handle_help(_client: Any, message: Any) -> None:
+            lines = ["❓ <b>COMMANDS</b>", "━━━━━━━━━━━━━━━━━━━━"]
+            for cmd, desc in BOT_COMMANDS:
+                lines.append(f"/{cmd} — {desc}")
+            await message.reply_text("\n".join(lines), reply_markup=build_main_menu_markup())
+
+        @self.client.on_message(filters.command("status"))
+        async def _handle_status(_client: Any, message: Any) -> None:
+            net_report, tg_ok = await run_network_monitor()
+            diag = collect_diagnostics(cfg)
+            text = (
+                f"<pre>{format_startup_banner(diag, tg_ok)}</pre>\n\n"
+                f"<pre>{net_report}</pre>"
+            )
+            await message.reply_text(text, reply_markup=build_main_menu_markup())
+
+        @self.client.on_message(filters.command(["source", "source_status"]))
+        async def _handle_source(_client: Any, message: Any) -> None:
+            uid = message.from_user.id if getattr(message, "from_user", None) else None
+            if not self._is_admin(uid):
+                await message.reply_text("⛔ Admin Telegram ID required.")
+                return
+            report = get_source_report(cfg)
+            await message.reply_text(
+                f"📦 <b>UPSTREAM SOURCE REPORT</b>\n<pre>{json.dumps(report, indent=2)}</pre>",
+                reply_markup=build_main_menu_markup(),
+            )
+
+        @self.client.on_message(filters.command("cookies"))
+        async def _handle_cookies(_client: Any, message: Any) -> None:
+            uid = message.from_user.id if getattr(message, "from_user", None) else None
+            if not self._is_admin(uid):
+                await message.reply_text("⛔ Admin Telegram ID required.")
+                return
+            await message.reply_text(
+                format_cookie_status_text(cfg),
+                reply_markup=build_cookie_menu_markup(),
+            )
+
+        @self.client.on_message(filters.document)
+        async def _handle_cookie_upload(_client: Any, message: Any) -> None:
+            uid = message.from_user.id if getattr(message, "from_user", None) else None
+            if not self._is_admin(uid):
+                return
+            doc = getattr(message, "document", None)
+            file_name = (getattr(doc, "file_name", "") or "").lower()
+            if not file_name.endswith(".txt"):
+                return
+            provider = "default"
+            if "crunchy" in file_name:
+                provider = "crunchyroll"
+            elif "prime" in file_name or "amazon" in file_name:
+                provider = "primevideo"
+            staged = cfg.temp_dir / f"upload_{uid}_{int(time.time())}.txt"
+            await message.download(file_name=str(staged))
+            ok, msg = install_cookie_atomic(cfg, staged, uid, provider=provider)
+            await message.reply_text(
+                f"{'✅' if ok else '❌'} {msg}",
+                reply_markup=build_cookie_menu_markup(),
+            )
+
+        @self.client.on_callback_query()
+        async def _handle_callbacks(_client: Any, callback: Any) -> None:
+            data = getattr(callback, "data", "") or ""
+            uid = callback.from_user.id if getattr(callback, "from_user", None) else None
+            msg = getattr(callback, "message", None)
+            await callback.answer()
+            if msg is None:
+                return
+
+            if data == "menu:main":
+                await msg.edit_text(
+                    build_welcome_text(cfg),
+                    reply_markup=build_main_menu_markup(),
+                )
+            elif data == "menu:help":
+                lines = ["❓ <b>COMMANDS</b>", "━━━━━━━━━━━━━━━━━━━━"]
+                for cmd, desc in BOT_COMMANDS:
+                    lines.append(f"/{cmd} — {desc}")
+                await msg.edit_text("\n".join(lines), reply_markup=build_main_menu_markup())
+            elif data == "menu:status":
+                net_report, tg_ok = await run_network_monitor()
+                diag = collect_diagnostics(cfg)
+                await msg.edit_text(
+                    f"<pre>{format_startup_banner(diag, tg_ok)}</pre>\n\n<pre>{net_report}</pre>",
+                    reply_markup=build_main_menu_markup(),
+                )
+            elif data == "menu:source":
+                if not self._is_admin(uid):
+                    await msg.edit_text("⛔ Admin Telegram ID required.", reply_markup=build_main_menu_markup())
+                    return
+                report = get_source_report(cfg)
+                await msg.edit_text(
+                    f"📦 <b>UPSTREAM SOURCE REPORT</b>\n<pre>{json.dumps(report, indent=2)}</pre>",
+                    reply_markup=build_main_menu_markup(),
+                )
+            elif data == "menu:cookies" or data == "cookie:status":
+                if not self._is_admin(uid):
+                    await msg.edit_text("⛔ Admin Telegram ID required.", reply_markup=build_main_menu_markup())
+                    return
+                await msg.edit_text(
+                    format_cookie_status_text(cfg),
+                    reply_markup=build_cookie_menu_markup(),
+                )
+            elif data.startswith("cookie:del:"):
+                provider = data.split(":", 2)[2]
+                ok, text = delete_cookie(cfg, uid or 0, provider=provider)
+                await msg.edit_text(
+                    f"{'✅' if ok else '❌'} {text}\n\n{format_cookie_status_text(cfg)}",
+                    reply_markup=build_cookie_menu_markup(),
+                )
+            elif data in ("menu:download", "menu:crunchyroll", "menu:primevideo"):
+                await msg.edit_text(
+                    "📥 Send a supported media URL.\n"
+                    "<i>Note: Windows-only upstream .bat/binaries in /app/vendor/DL "
+                    "are audited and not executed on Linux.</i>",
+                    reply_markup=build_main_menu_markup(),
+                )
 
     async def start(self) -> None:
         ensure_directories(self.cfg)
@@ -694,12 +855,15 @@ class CBGramDLWorker:
             return
 
         self.client = self._build_client()
+        self._register_handlers()
+
         if hasattr(self.client, "start"):
             await self.client.start()
         elif hasattr(self.client, "connect"):
             await self.client.connect()
 
-        LOGGER.info("CBGram worker started.")
+        await self._register_bot_commands()
+        LOGGER.info("CBGram worker started and listening for updates.")
         await self.stop_event.wait()
 
     async def shutdown(self) -> None:
