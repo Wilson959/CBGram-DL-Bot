@@ -662,6 +662,10 @@ def format_cookie_status_text(cfg: BotConfig) -> str:
     return "\n".join(lines)
 
 
+def _clean_session_string(raw: str) -> str:
+    return "".join(raw.split()).strip('"').strip("'")
+
+
 class CBGramDLWorker:
     def __init__(self, cfg: BotConfig) -> None:
         self.cfg = cfg
@@ -671,7 +675,7 @@ class CBGramDLWorker:
         self.db: sqlite3.Connection | None = None
         self.client: Any = None
 
-    def _build_client(self) -> Any:
+    def _build_client(self, *, include_session_string: bool = True) -> Any:
         import cbgram  # type: ignore
 
         client_cls = getattr(cbgram, "Client", None)
@@ -679,14 +683,15 @@ class CBGramDLWorker:
             raise RuntimeError("cbgram.Client not found in installed cbgram package.")
 
         session_path = str(self.cfg.session_dir / self.cfg.session_name)
+        cleaned_session = _clean_session_string(self.cfg.session_string)
         kwargs: dict[str, Any] = {
             "name": session_path,
             "api_id": self.cfg.api_id,
             "api_hash": self.cfg.api_hash,
             "bot_token": self.cfg.bot_token,
         }
-        if self.cfg.session_string:
-            kwargs["session_string"] = self.cfg.session_string
+        if include_session_string and cleaned_session:
+            kwargs["session_string"] = cleaned_session
         return client_cls(**kwargs)
 
     def _is_admin(self, user_id: int | None) -> bool:
@@ -694,7 +699,9 @@ class CBGramDLWorker:
 
     async def _register_bot_commands(self) -> None:
         if self.client is None or not hasattr(self.client, "set_bot_commands"):
-            LOGGER.warning("cbgram client does not expose set_bot_commands(); skipping auto-menu.")
+            LOGGER.warning(
+                "cbgram client does not expose set_bot_commands(); skipping auto-menu."
+            )
             return
         try:
             from cbgram.types import BotCommand  # type: ignore
@@ -723,7 +730,9 @@ class CBGramDLWorker:
             lines = ["❓ <b>COMMANDS</b>", "━━━━━━━━━━━━━━━━━━━━"]
             for cmd, desc in BOT_COMMANDS:
                 lines.append(f"/{cmd} — {desc}")
-            await message.reply_text("\n".join(lines), reply_markup=build_main_menu_markup())
+            await message.reply_text(
+                "\n".join(lines), reply_markup=build_main_menu_markup()
+            )
 
         @self.client.on_message(filters.command("status"))
         async def _handle_status(_client: Any, message: Any) -> None:
@@ -737,7 +746,11 @@ class CBGramDLWorker:
 
         @self.client.on_message(filters.command(["source", "source_status"]))
         async def _handle_source(_client: Any, message: Any) -> None:
-            uid = message.from_user.id if getattr(message, "from_user", None) else None
+            uid = (
+                message.from_user.id
+                if getattr(message, "from_user", None)
+                else None
+            )
             if not self._is_admin(uid):
                 await message.reply_text("⛔ Admin Telegram ID required.")
                 return
@@ -749,7 +762,11 @@ class CBGramDLWorker:
 
         @self.client.on_message(filters.command("cookies"))
         async def _handle_cookies(_client: Any, message: Any) -> None:
-            uid = message.from_user.id if getattr(message, "from_user", None) else None
+            uid = (
+                message.from_user.id
+                if getattr(message, "from_user", None)
+                else None
+            )
             if not self._is_admin(uid):
                 await message.reply_text("⛔ Admin Telegram ID required.")
                 return
@@ -760,7 +777,11 @@ class CBGramDLWorker:
 
         @self.client.on_message(filters.document)
         async def _handle_cookie_upload(_client: Any, message: Any) -> None:
-            uid = message.from_user.id if getattr(message, "from_user", None) else None
+            uid = (
+                message.from_user.id
+                if getattr(message, "from_user", None)
+                else None
+            )
             if not self._is_admin(uid):
                 return
             doc = getattr(message, "document", None)
@@ -783,7 +804,11 @@ class CBGramDLWorker:
         @self.client.on_callback_query()
         async def _handle_callbacks(_client: Any, callback: Any) -> None:
             data = getattr(callback, "data", "") or ""
-            uid = callback.from_user.id if getattr(callback, "from_user", None) else None
+            uid = (
+                callback.from_user.id
+                if getattr(callback, "from_user", None)
+                else None
+            )
             msg = getattr(callback, "message", None)
             await callback.answer()
             if msg is None:
@@ -798,7 +823,9 @@ class CBGramDLWorker:
                 lines = ["❓ <b>COMMANDS</b>", "━━━━━━━━━━━━━━━━━━━━"]
                 for cmd, desc in BOT_COMMANDS:
                     lines.append(f"/{cmd} — {desc}")
-                await msg.edit_text("\n".join(lines), reply_markup=build_main_menu_markup())
+                await msg.edit_text(
+                    "\n".join(lines), reply_markup=build_main_menu_markup()
+                )
             elif data == "menu:status":
                 net_report, tg_ok = await run_network_monitor()
                 diag = collect_diagnostics(cfg)
@@ -808,16 +835,22 @@ class CBGramDLWorker:
                 )
             elif data == "menu:source":
                 if not self._is_admin(uid):
-                    await msg.edit_text("⛔ Admin Telegram ID required.", reply_markup=build_main_menu_markup())
+                    await msg.edit_text(
+                        "⛔ Admin Telegram ID required.",
+                        reply_markup=build_main_menu_markup(),
+                    )
                     return
                 report = get_source_report(cfg)
                 await msg.edit_text(
                     f"📦 <b>UPSTREAM SOURCE REPORT</b>\n<pre>{json.dumps(report, indent=2)}</pre>",
                     reply_markup=build_main_menu_markup(),
                 )
-            elif data == "menu:cookies" or data == "cookie:status":
+            elif data in ("menu:cookies", "cookie:status"):
                 if not self._is_admin(uid):
-                    await msg.edit_text("⛔ Admin Telegram ID required.", reply_markup=build_main_menu_markup())
+                    await msg.edit_text(
+                        "⛔ Admin Telegram ID required.",
+                        reply_markup=build_main_menu_markup(),
+                    )
                     return
                 await msg.edit_text(
                     format_cookie_status_text(cfg),
@@ -838,6 +871,32 @@ class CBGramDLWorker:
                     reply_markup=build_main_menu_markup(),
                 )
 
+    async def _start_client_with_fallback(self) -> None:
+        cleaned_session = _clean_session_string(self.cfg.session_string)
+        self.client = self._build_client(include_session_string=True)
+        self._register_handlers()
+
+        try:
+            if hasattr(self.client, "start"):
+                await self.client.start()
+            elif hasattr(self.client, "connect"):
+                await self.client.connect()
+            return
+        except ValueError as exc:
+            if not cleaned_session or "corrupted" not in str(exc).lower():
+                raise
+            LOGGER.warning(
+                "TELEGRAM_SESSION_STRING failed integrity check; falling back to bot_token + disk session."
+            )
+
+        await self._stop_client_quietly()
+        self.client = self._build_client(include_session_string=False)
+        self._register_handlers()
+        if hasattr(self.client, "start"):
+            await self.client.start()
+        elif hasattr(self.client, "connect"):
+            await self.client.connect()
+
     async def start(self) -> None:
         ensure_directories(self.cfg)
         self.db = init_sqlite(self.cfg.database_path)
@@ -854,28 +913,29 @@ class CBGramDLWorker:
             await self.stop_event.wait()
             return
 
-        self.client = self._build_client()
-        self._register_handlers()
-
-        if hasattr(self.client, "start"):
-            await self.client.start()
-        elif hasattr(self.client, "connect"):
-            await self.client.connect()
-
+        await self._start_client_with_fallback()
         await self._register_bot_commands()
         LOGGER.info("CBGram worker started and listening for updates.")
         await self.stop_event.wait()
 
-    async def shutdown(self) -> None:
-        self.stop_event.set()
-        if self.client is not None:
-            for method_name in ("stop", "disconnect", "close"):
-                method = getattr(self.client, method_name, None)
-                if callable(method):
+    async def _stop_client_quietly(self) -> None:
+        if self.client is None:
+            return
+        for method_name in ("stop", "disconnect", "close"):
+            method = getattr(self.client, method_name, None)
+            if callable(method):
+                try:
                     res = method()
                     if asyncio.iscoroutine(res):
                         await res
-                    break
+                except Exception:
+                    pass
+                break
+        self.client = None
+
+    async def shutdown(self) -> None:
+        self.stop_event.set()
+        await self._stop_client_quietly()
         if self.db is not None:
             self.db.close()
             self.db = None
