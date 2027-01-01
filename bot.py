@@ -11,6 +11,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -158,6 +159,7 @@ class BotConfig:
     prime_check_url: str
     prime_check_timeout_sec: float
     prime_check_threads: int
+    fuckdl_device: str
 
     @classmethod
     def from_env(cls) -> "BotConfig":
@@ -217,6 +219,7 @@ class BotConfig:
                 os.getenv("PRIME_CHECK_TIMEOUT_SEC", "10.0")
             ),
             prime_check_threads=max(1, int(os.getenv("PRIME_CHECK_THREADS", "10"))),
+            fuckdl_device=os.getenv("FUCKDL_DEVICE", "").strip(),
         )
 
 
@@ -625,6 +628,25 @@ def select_single_hit_account(
     return accounts[safe_idx]
 
 
+def materialize_account_cookie_file(
+    account: dict[str, Any] | None, temp_dir: Path
+) -> Path | None:
+    if not account or not account.get("netscape_lines"):
+        return None
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    fd, raw_path = tempfile.mkstemp(prefix="pv_acct_", suffix=".txt", dir=str(temp_dir))
+    cookie_path = Path(raw_path)
+    try:
+        os.chmod(cookie_path, 0o600)
+        lines = ["# Netscape HTTP Cookie File", *account["netscape_lines"], ""]
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines))
+    except Exception:
+        cookie_path.unlink(missing_ok=True)
+        raise
+    return cookie_path
+
+
 def run_prime_check_to_default(
     cfg: BotConfig,
     input_dir: Path,
@@ -708,6 +730,63 @@ def extract_and_check_support_zip(cfg: BotConfig, zip_path: Path) -> dict[str, A
     return summary
 
 
+def discover_fuckdl_devices(source_dir: Path) -> dict[str, Any]:
+    devices_dir = source_dir / "fuckdl" / "devices"
+    if not devices_dir.is_dir():
+        return {
+            "exists": False,
+            "path": str(devices_dir),
+            "files": [],
+            "profiles": [],
+        }
+
+    ignored_suffixes = {".exe", ".bat", ".dll", ".cmd", ".ps1"}
+    files: list[str] = []
+    profiles: list[dict[str, Any]] = []
+
+    for path in sorted(devices_dir.rglob("*")):
+        if not path.is_file():
+            continue
+        rel = str(path.relative_to(devices_dir))
+        if path.suffix.lower() in ignored_suffixes:
+            continue
+        files.append(rel)
+
+        if path.suffix.lower() == ".json":
+            try:
+                data = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
+                profiles.append(
+                    {
+                        "name": path.stem,
+                        "file": rel,
+                        "keys": sorted(data.keys()) if isinstance(data, dict) else [],
+                    }
+                )
+            except Exception as exc:
+                profiles.append({"name": path.stem, "file": rel, "error": str(exc)})
+
+    return {
+        "exists": True,
+        "path": str(devices_dir),
+        "files": files,
+        "profiles": profiles,
+    }
+
+
+def select_fuckdl_device(
+    source_dir: Path, preferred_name: str | None = None
+) -> dict[str, Any] | None:
+    info = discover_fuckdl_devices(source_dir)
+    profiles = info.get("profiles") or []
+    if not profiles:
+        return None
+    if preferred_name:
+        for prof in profiles:
+            if prof.get("name", "").lower() == preferred_name.lower():
+                return prof
+    return profiles[0]
+
+
 def parse_prime_video_url(url: str) -> dict[str, str | None]:
     parsed = urlparse(url.strip())
     match = re.search(r"/region/([^/]+)/detail/([^/?#]+)", parsed.path)
@@ -772,6 +851,7 @@ def audit_upstream_tree(source_dir: Path) -> dict[str, Any]:
         "bat_scripts_detected": bat_count,
         "linux_native_execution": False,
         "supported_service_catalog_count": len(UPSTREAM_SERVICES_E82D203),
+        "fuckdl_devices": discover_fuckdl_devices(source_dir),
     }
 
 
@@ -811,16 +891,18 @@ def get_upstream_commit(source_dir: Path) -> str:
 
 def get_source_report(cfg: BotConfig) -> dict[str, Any]:
     report_path = cfg.data_dir / "source" / "report.json"
+    base_report: dict[str, Any] = {}
     if report_path.is_file():
         try:
-            return json.loads(report_path.read_text(encoding="utf-8"))
+            base_report = json.loads(report_path.read_text(encoding="utf-8"))
         except Exception:
-            pass
+            base_report = {}
     audit = audit_upstream_tree(cfg.source_dir)
     return {
         "repository": cfg.upstream_repo,
         "branch": cfg.upstream_branch,
         "commit": get_upstream_commit(cfg.source_dir),
+        **base_report,
         **audit,
     }
 
@@ -868,6 +950,8 @@ def format_startup_banner(diag: dict[str, Any], tg_reachable: bool) -> str:
         if diag["ram_available_mib"] is not None
         else "unavailable"
     )
+    devices_info = diag["upstream_audit"].get("fuckdl_devices") or {}
+    device_count = len(devices_info.get("files") or [])
     return "\n".join(
         [
             "CBGRAM × CBCRYPTO",
@@ -885,6 +969,7 @@ def format_startup_banner(diag: dict[str, Any], tg_reachable: bool) -> str:
             f"[✓] FFmpeg version: {diag['ffmpeg']}",
             f"[✓] FFprobe version: {diag['ffprobe']}",
             f"[✓] Upstream source commit: {diag['upstream_commit']}",
+            f"[✓] fuckdl/devices files: {device_count}",
             f"[{tg_mark}] Telegram connectivity: {'reachable' if tg_reachable else 'unreachable'}",
         ]
     )
@@ -1013,10 +1098,53 @@ async def close_button_ui(client: Any, msg: Any) -> None:
         pass
 
 
+def _track_selectors(selected: set[str]) -> tuple[str, str]:
+    video_map = {
+        "v_2160p_dv": "bestvideo[height<=2160]/bestvideo",
+        "v_1080p_hdr": "bestvideo[height<=1080]/bestvideo",
+        "v_1080p_sdr": "bestvideo[height<=1080]/bestvideo",
+        "v_720p": "bestvideo[height<=720]/bestvideo",
+    }
+    audio_pref: list[str] = []
+    if "t_hi" in selected:
+        audio_pref.append("bestaudio[language*=hi]")
+    if "t_te" in selected:
+        audio_pref.append("bestaudio[language*=te]")
+    if "t_ta" in selected:
+        audio_pref.append("bestaudio[language*=ta]")
+    if "t_en" in selected:
+        audio_pref.append("bestaudio[language*=en]")
+    audio_pref.append("bestaudio/best")
+    v_expr = next((video_map[k] for k in video_map if k in selected), "bestvideo/best")
+    return v_expr, "/".join(audio_pref)
+
+
+async def _send_output_file(client: Any, msg: Any, file_path: Path, caption: str) -> bool:
+    chat_id = getattr(getattr(msg, "chat", None), "id", None)
+    if client is None or chat_id is None:
+        return False
+    for method_name in ("send_video", "send_document"):
+        fn = getattr(client, method_name, None)
+        if not callable(fn):
+            continue
+        try:
+            if method_name == "send_video":
+                res = fn(chat_id, video=str(file_path), caption=caption)
+            else:
+                res = fn(chat_id, document=str(file_path), caption=caption)
+            if asyncio.iscoroutine(res):
+                await res
+            return True
+        except Exception as exc:
+            LOGGER.warning("%s failed for %s: %s", method_name, file_path.name, exc)
+    return False
+
+
 async def run_tracked_transfer(
     client: Any,
     msg: Any,
     *,
+    cfg: BotConfig,
     job: dict[str, Any],
     account: dict[str, Any] | None,
     edit_interval: float = 3.0,
@@ -1028,45 +1156,155 @@ async def run_tracked_transfer(
         if account
         else "none (default.txt empty)"
     )
-    selected_list = ", ".join(sorted(job["selected"])) or "none"
+    selected: set[str] = set(job.get("selected") or ())
+    selected_list = ", ".join(sorted(selected)) or "none"
 
-    for phase_name, total_bytes in (
-        ("📥 Downloading", 250 * 1024 * 1024),
-        ("📤 Uploading", 250 * 1024 * 1024),
-    ):
-        prog = TransferProgress(phase=phase_name, total_bytes=total_bytes)
-        steps = 5
-        chunk = total_bytes // steps
-        for step in range(1, steps + 1):
-            await asyncio.sleep(0.6)
-            prog.done_bytes = total_bytes if step == steps else step * chunk
+    device = select_fuckdl_device(
+        cfg.source_dir, preferred_name=cfg.fuckdl_device or None
+    )
+    device_label = device["file"] if device else "none (devices dir empty)"
+
+    dl_bin = os.getenv("MEDIA_DL_BIN", "yt-dlp").strip()
+    dl_path = shutil.which(dl_bin)
+    cookie_file = materialize_account_cookie_file(account, cfg.temp_dir)
+    out_path = cfg.download_dir / f"{job['provider']}_{int(time.time())}.{cfg.default_container}"
+
+    try:
+        if not dl_path:
+            await msg.edit_text(
+                f"❌ <b>DOWNLOAD FAILED</b>\n"
+                f"Account: <code>{acct_label}</code>\n"
+                f"Device profile: <code>{device_label}</code>\n"
+                f"Tracks: <code>{selected_list}</code>\n"
+                f"Reason: <code>{dl_bin}</code> is not installed in the container; "
+                f"<code>fuckdl/devices/</code> profiles are metadata-only on Linux.",
+                reply_markup=None,
+            )
+            return
+
+        v_expr, a_expr = _track_selectors(selected)
+        cmd = [
+            dl_path,
+            "--no-playlist",
+            "--newline",
+            "-f",
+            f"{v_expr}+{a_expr}/best",
+            "--merge-output-format",
+            cfg.default_container,
+            "-o",
+            str(out_path),
+        ]
+        if cookie_file is not None:
+            cmd.extend(["--cookies", str(cookie_file)])
+        cmd.append(job["url"])
+
+        prog = TransferProgress(phase="📥 Downloading", total_bytes=0)
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        tail_lines: list[str] = []
+
+        assert proc.stdout is not None
+        while True:
+            line = await proc.stdout.readline()
+            if not line:
+                break
+            decoded = line.decode("utf-8", errors="ignore").strip()
+            if decoded:
+                tail_lines.append(decoded)
+                tail_lines = tail_lines[-6:]
+
+            if out_path.exists():
+                prog.done_bytes = out_path.stat().st_size
             now = time.monotonic()
-            if step == 1 or step == steps or (now - prog.last_edit_at) >= edit_interval:
+            if (now - prog.last_edit_at) >= edit_interval:
                 prog.last_edit_at = now
-                text = (
-                    f"🎬 <b>{job['provider'].upper()} TRANSFER</b>\n"
-                    f"Account: <code>{acct_label}</code>\n"
-                    f"Tracks: <code>{selected_list}</code>\n\n"
-                    f"{prog.render()}"
-                )
                 try:
-                    await msg.edit_text(text, reply_markup=None)
+                    await msg.edit_text(
+                        f"🎬 <b>{job['provider'].upper()} TRANSFER</b>\n"
+                        f"Account: <code>{acct_label}</code>\n"
+                        f"Device: <code>{device_label}</code>\n"
+                        f"Tracks: <code>{selected_list}</code>\n\n"
+                        f"{prog.render()}",
+                        reply_markup=None,
+                    )
                 except Exception:
                     pass
 
-    await msg.edit_text(
-        f"✅ <b>COMPLETE</b>\nAccount used: <code>{acct_label}</code>\nTracks: <code>{selected_list}</code>",
-        reply_markup=None,
-    )
+        rc = await proc.wait()
+        actual_file = (
+            out_path
+            if out_path.is_file()
+            else next(iter(sorted(cfg.download_dir.glob(f"{out_path.stem}.*"))), None)
+        )
+        if rc != 0 or actual_file is None or actual_file.stat().st_size == 0:
+            err_tail = "\n".join(tail_lines) or "No output file produced (likely DRM/auth block)."
+            await msg.edit_text(
+                f"❌ <b>DOWNLOAD FAILED (exit={rc})</b>\n"
+                f"Account: <code>{acct_label}</code>\n"
+                f"Device: <code>{device_label}</code>\n"
+                f"Tracks: <code>{selected_list}</code>\n"
+                f"<pre>{err_tail[:1200]}</pre>",
+                reply_markup=None,
+            )
+            return
+
+        upload_prog = TransferProgress(
+            phase="📤 Uploading", total_bytes=actual_file.stat().st_size
+        )
+        try:
+            await msg.edit_text(
+                f"🎬 <b>{job['provider'].upper()} TRANSFER</b>\n"
+                f"Account: <code>{acct_label}</code>\n"
+                f"Device: <code>{device_label}</code>\n"
+                f"File: <code>{actual_file.name}</code> ({upload_prog.total_bytes} B)\n\n"
+                f"{upload_prog.render()}",
+                reply_markup=None,
+            )
+        except Exception:
+            pass
+
+        sent = await _send_output_file(
+            client,
+            msg,
+            actual_file,
+            caption=f"✅ {job['provider']} | Account {acct_label} | {selected_list}",
+        )
+        if not sent:
+            await msg.edit_text(
+                f"❌ <b>UPLOAD FAILED</b>\nFile saved at <code>{actual_file}</code>, "
+                f"but Telegram send failed.",
+                reply_markup=None,
+            )
+            return
+
+        await msg.edit_text(
+            f"✅ <b>COMPLETE & SENT</b>\n"
+            f"Account: <code>{acct_label}</code>\n"
+            f"Device: <code>{device_label}</code>\n"
+            f"File: <code>{actual_file.name}</code>",
+            reply_markup=None,
+        )
+    finally:
+        if cookie_file is not None:
+            cookie_file.unlink(missing_ok=True)
+        if cfg.auto_cleanup and not cfg.keep_files:
+            for candidate in cfg.download_dir.glob(f"{out_path.stem}*"):
+                candidate.unlink(missing_ok=True)
 
 
 def build_welcome_text(cfg: BotConfig) -> str:
     commit = get_upstream_commit(cfg.source_dir)
+    device = select_fuckdl_device(cfg.source_dir, preferred_name=cfg.fuckdl_device or None)
+    device_name = device["file"] if device else "none"
     return (
         "⚡ <b>CBGRAM × CBCRYPTO — DL SOURCE ENGINE</b>\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
         f"🖥️ <b>Region:</b> <code>{cfg.render_region}</code>\n"
         f"📦 <b>Upstream Commit:</b> <code>{commit}</code>\n"
+        f"🧩 <b>Device Profile:</b> <code>{device_name}</code>\n"
         f"📁 <b>Source Dir:</b> <code>{cfg.source_dir}</code>\n\n"
         "Send a Prime Video / media URL to inspect qualities & audio tracks, "
         "or upload <code>support.zip</code> / <code>.txt</code> cookies."
@@ -1183,6 +1421,8 @@ def build_track_selection_markup(
 def format_track_inspection_text(cfg: BotConfig, job_id: str, job: dict[str, Any]) -> str:
     hits_path = prime_default_hits_path(cfg)
     accounts = load_default_hit_accounts(hits_path)
+    device = select_fuckdl_device(cfg.source_dir, preferred_name=cfg.fuckdl_device or None)
+    device_name = device["file"] if device else "none"
     selected_labels = [
         t["label"] for t in job["tracks"] if t["id"] in job["selected"]
     ]
@@ -1191,6 +1431,7 @@ def format_track_inspection_text(cfg: BotConfig, job_id: str, job: dict[str, Any
         "🎬 <b>MEDIA TRACKS & QUALITIES</b>",
         "━━━━━━━━━━━━━━━━━━━━",
         f"Provider: <code>{job['provider']}</code>",
+        f"Device: <code>{device_name}</code>",
     ]
     if parsed.get("region") or parsed.get("title_id"):
         lines.append(
@@ -1476,6 +1717,7 @@ class CBGramDLWorker:
                         run_tracked_transfer(
                             _client,
                             msg,
+                            cfg=cfg,
                             job=job,
                             account=account,
                             edit_interval=cfg.progress_edit_interval_sec,
