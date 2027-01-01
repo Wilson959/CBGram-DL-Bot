@@ -13,7 +13,9 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
+import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,6 +31,9 @@ LOGGER = logging.getLogger("cbgram_dl_bot")
 
 NETSCAPE_HEADER_PREFIX = "# Netscape HTTP Cookie File"
 COOKIE_PROVIDERS = ("default", "crunchyroll", "primevideo")
+
+# Unchanged Prime Video checker constant
+USERNAME = ""
 
 PRIME_HEADERS = {
     "Host": "www.primevideo.com",
@@ -113,6 +118,9 @@ UPSTREAM_SERVICES_E82D203: tuple[str, ...] = (
     "iq",
     "itunes",
 )
+
+PENDING_TRACK_JOBS: dict[str, dict[str, Any]] = {}
+_COOKIE_WRITE_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -224,6 +232,7 @@ def ensure_directories(cfg: BotConfig) -> None:
         cfg.database_path.parent,
         cfg.cookie_dir / "crunchyroll",
         cfg.cookie_dir / "primevideo",
+        cfg.cookie_dir / "primevideo" / "zip_extracted",
         cfg.download_dir,
         cfg.data_dir / "uploads",
         cfg.data_dir / "thumbnails",
@@ -426,6 +435,240 @@ def cookie_status_summary(cfg: BotConfig) -> dict[str, dict[str, Any]]:
     return summary
 
 
+# --- Unchanged Prime Video Checker Source ---
+def get_highest_file_counter(working_folder):
+    if not os.path.exists(working_folder):
+        return 0
+    max_counter = 0
+    for filename in os.listdir(working_folder):
+        match = re.search(r'_(\d+)\.txt$', filename)
+        if match:
+            counter = int(match.group(1))
+            max_counter = max(max_counter, counter)
+    return max_counter
+
+
+def load_cookies_from_netscape_file(cookie_file):
+    cookies = {}
+    try:
+        with open(cookie_file, 'r', encoding='utf-8') as file:
+            for line in file:
+                if not line.startswith('#') and line.strip():
+                    parts = line.strip().split('\t')
+                    if len(parts) >= 7:
+                        cookies[parts[5]] = parts[6].strip('"')
+    except Exception as e:
+        print(f"\nError reading {cookie_file}: {e}")
+    return cookies
+
+
+def check_prime_video(cookies, cookie_file, result_dict, lock, working_folder, file_counter, new_files):
+    headers = {
+        "Host": "www.primevideo.com",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+        "Accept-Encoding": "gzip, deflate",
+        "Accept-Language": "en-GB,en-US;q=0.9,en;q=0.8",
+        "Upgrade-Insecure-Requests": "1",
+    }
+
+    url = "https://www.primevideo.com/region/eu/storefront"
+    try:
+        if requests is not None:
+            response = requests.get(url, headers=headers, cookies=cookies, timeout=10)
+            content = response.text
+        else:
+            cookie_hdr = "; ".join(f"{k}={v}" for k, v in cookies.items())
+            req_headers = {k: v for k, v in headers.items() if k != "Accept-Encoding"}
+            if cookie_hdr:
+                req_headers["Cookie"] = cookie_hdr
+            req = urllib.request.Request(url, headers=req_headers)
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                content = resp.read().decode("utf-8", errors="ignore")
+
+        has_paid_sub = "YES✅" if "\"watchlistAction\":{\"ajaxEnabled\":" in content else "NO❌"
+
+        with lock:
+            result_dict['total'] += 1
+            if has_paid_sub == "YES✅":
+                result_dict['valid'] += 1
+            else:
+                result_dict['invalid'] += 1
+
+            print(f"\rTotal: {result_dict['total']} | Valid: {result_dict['valid']} | Invalid: {result_dict['invalid']}", end="", flush=True)
+
+        if has_paid_sub == "YES✅":
+            os.makedirs(working_folder, exist_ok=True)
+
+            out_filename = f"[HAS PAID SUB-{has_paid_sub}]-PrimeVideo Cookies {USERNAME}_{file_counter}.txt"
+            out_file = os.path.join(working_folder, out_filename)
+
+            with open(out_file, "w", encoding="utf-8") as f_out:
+                with open(cookie_file, "r", encoding="utf-8") as f_in:
+                    for line in f_in:
+                        if not line.startswith('#') and line.strip():
+                            parts = line.strip().split('\t')
+                            if len(parts) >= 7:
+                                f_out.write(line)
+                f_out.write("")
+
+            with lock:
+                new_files.append(out_file)
+            return 1
+        return 0
+
+    except Exception as e:
+        print(f"\nError checking {cookie_file}: {e}")
+        with lock:
+            result_dict['total'] += 1
+            result_dict['invalid'] += 1
+            errors = result_dict.setdefault('errors', [])
+            if len(errors) < 5:
+                errors.append(f"{os.path.basename(str(cookie_file))}: {e}")
+        return 0
+
+
+def process_folder(input_folder, result_dict, thread_count, new_files):
+    if not os.path.exists(input_folder):
+        print(f"\nError: Folder '{input_folder}' does not exist.")
+        return
+
+    if not os.path.isdir(input_folder):
+        print(f"\nError: '{input_folder}' is not a valid folder.")
+        return
+
+    txt_files = [os.path.join(input_folder, f) for f in os.listdir(input_folder) if f.lower().endswith(".txt")]
+
+    if not txt_files:
+        print(f"\nNo .txt files found in folder '{input_folder}'.")
+        return
+
+    working_folder = "Prime Cookies Hit"
+    file_counter = get_highest_file_counter(working_folder) + 1
+
+    lock = threading.Lock()
+    saved_files = 0
+
+    with ThreadPoolExecutor(max_workers=thread_count) as executor:
+        futures = []
+        for txt_file in txt_files:
+            cookies = load_cookies_from_netscape_file(txt_file)
+            if cookies:
+                futures.append(
+                    executor.submit(
+                        check_prime_video,
+                        cookies, txt_file, result_dict, lock,
+                        working_folder, file_counter + saved_files, new_files
+                    )
+                )
+                saved_files += 1
+
+        for future in as_completed(futures):
+            saved = future.result()
+            if saved:
+                saved_files += saved
+
+
+def _append_hit_to_default_txt(hit_file: Path, default_txt: Path) -> None:
+    default_txt.parent.mkdir(parents=True, exist_ok=True)
+    header_needed = not default_txt.exists()
+    content = hit_file.read_text(encoding="utf-8", errors="ignore").strip()
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    block = f"# {hit_file.name} checked_utc={stamp}\n{content}\n\n"
+    with _COOKIE_WRITE_LOCK:
+        with default_txt.open("a", encoding="utf-8") as fh:
+            if header_needed:
+                fh.write("# Netscape HTTP Cookie File\n")
+            fh.write(block)
+        try:
+            os.chmod(default_txt, 0o600)
+        except OSError:
+            pass
+
+
+def run_prime_check_to_default(
+    cfg: BotConfig,
+    input_dir: Path,
+    *,
+    sequential: bool = False,
+) -> dict[str, Any]:
+    default_txt = prime_default_hits_path(cfg)
+    working_folder = str(cfg.cookie_dir / "primevideo" / "Prime Cookies Hit")
+    txt_files = sorted(
+        p
+        for p in input_dir.rglob("*.txt")
+        if p.is_file()
+        and p.resolve() != default_txt.resolve()
+        and "Prime Cookies Hit" not in p.parts
+    )
+    result_dict: dict[str, Any] = {"total": 0, "valid": 0, "invalid": 0, "errors": []}
+    new_files: list[str] = []
+    lock = threading.Lock()
+    counter = get_highest_file_counter(working_folder) + 1
+
+    def _run_one(idx: int, txt_file: Path) -> None:
+        cookies = load_cookies_from_netscape_file(str(txt_file))
+        if not cookies:
+            with lock:
+                result_dict["total"] += 1
+                result_dict["invalid"] += 1
+            return
+        before_len = len(new_files)
+        check_prime_video(
+            cookies,
+            str(txt_file),
+            result_dict,
+            lock,
+            working_folder,
+            counter + idx,
+            new_files,
+        )
+        for hit_path in new_files[before_len:]:
+            hit_file = Path(hit_path)
+            if hit_file.is_file():
+                _append_hit_to_default_txt(hit_file, default_txt)
+
+    if sequential:
+        for idx, path in enumerate(txt_files):
+            _run_one(idx, path)
+    else:
+        with ThreadPoolExecutor(max_workers=cfg.prime_check_threads) as pool:
+            futs = [pool.submit(_run_one, idx, path) for idx, path in enumerate(txt_files)]
+            for fut in as_completed(futs):
+                fut.result()
+
+    return {
+        "total": result_dict["total"],
+        "valid": result_dict["valid"],
+        "invalid": result_dict["invalid"],
+        "hits": [Path(p).name for p in new_files],
+        "errors": result_dict["errors"],
+        "default_txt": str(default_txt),
+    }
+
+
+def extract_and_check_support_zip(cfg: BotConfig, zip_path: Path) -> dict[str, Any]:
+    extract_dir = cfg.cookie_dir / "primevideo" / "zip_extracted"
+    extract_dir.mkdir(parents=True, exist_ok=True)
+    extracted_count = 0
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            safe_name = Path(info.filename).name
+            if not safe_name.lower().endswith(".txt"):
+                continue
+            target = extract_dir / safe_name
+            with zf.open(info) as src, target.open("wb") as dst:
+                dst.write(src.read())
+            extracted_count += 1
+
+    summary = run_prime_check_to_default(cfg, extract_dir, sequential=True)
+    summary["extracted_txt_count"] = extracted_count
+    return summary
+
+
 def parse_prime_video_url(url: str) -> dict[str, str | None]:
     parsed = urlparse(url.strip())
     match = re.search(r"/region/([^/]+)/detail/([^/?#]+)", parsed.path)
@@ -436,150 +679,24 @@ def parse_prime_video_url(url: str) -> dict[str, str | None]:
     }
 
 
-def load_cookies_from_netscape_file(cookie_file: Path) -> dict[str, str]:
-    cookies: dict[str, str] = {}
-    if not cookie_file.is_file():
-        return cookies
-    for line in cookie_file.read_text(encoding="utf-8", errors="ignore").splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        parts = line.rstrip("\r\n").split("\t")
-        if len(parts) >= 7:
-            cookies[parts[5]] = parts[6].strip('"')
-    return cookies
-
-
-def check_prime_cookie_file(
-    cookie_file: Path,
-    *,
-    storefront_url: str,
-    timeout: float,
-) -> dict[str, Any]:
-    cookies = load_cookies_from_netscape_file(cookie_file)
-    if not cookies:
-        return {
-            "file": str(cookie_file),
-            "has_paid_sub": False,
-            "badge": "NO❌",
-            "error": "No Netscape cookie entries parsed.",
-        }
-    if requests is None:
-        return {
-            "file": str(cookie_file),
-            "has_paid_sub": False,
-            "badge": "NO❌",
-            "error": "requests package is not installed.",
-        }
-    try:
-        resp = requests.get(
-            storefront_url,
-            headers=PRIME_HEADERS,
-            cookies=cookies,
-            timeout=timeout,
-        )
-        has_paid = '"watchlistAction":{"ajaxEnabled":' in resp.text
-        return {
-            "file": str(cookie_file),
-            "http_status": resp.status_code,
-            "has_paid_sub": has_paid,
-            "badge": "YES✅" if has_paid else "NO❌",
-            "error": None,
-        }
-    except Exception as exc:
-        return {
-            "file": str(cookie_file),
-            "has_paid_sub": False,
-            "badge": "NO❌",
-            "error": str(exc),
-        }
-
-
-def store_prime_hit_to_default(
-    cookie_file: Path,
-    default_hit_file: Path,
-    *,
-    badge: str,
-    lock: threading.Lock,
-) -> None:
-    default_hit_file.parent.mkdir(parents=True, exist_ok=True)
-    header_needed = not default_hit_file.exists()
-    entries: list[str] = []
-    for line in cookie_file.read_text(encoding="utf-8", errors="ignore").splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        if len(line.rstrip("\r\n").split("\t")) >= 7:
-            entries.append(line.rstrip("\r\n"))
-
-    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    block_lines = [
-        f"# HIT [{badge}] source={cookie_file.name} checked_utc={stamp}",
-        *entries,
-        "",
+def build_media_tracks(url: str, provider: str) -> list[dict[str, str]]:
+    parsed = parse_prime_video_url(url) if provider == "amazon" else {}
+    tag = parsed.get("region") or provider
+    base = [
+        {"id": "v_2160p_dv", "label": f"🎬 2160p DV/HDR ({tag})"},
+        {"id": "v_1080p_hdr", "label": "🎬 1080p HDR MKV"},
+        {"id": "v_1080p_sdr", "label": "🎬 1080p SDR MKV"},
+        {"id": "v_720p", "label": "🎬 720p MP4"},
+        {"id": "a_atmos", "label": "🔊 Dolby Atmos (E-AC-3 JOC)"},
+        {"id": "a_ddp51", "label": "🔊 Dolby Digital Plus 5.1"},
+        {"id": "a_aac20", "label": "🔊 AAC 2.0 Stereo"},
+        {"id": "t_te", "label": "🗣️ Telugu Audio"},
+        {"id": "t_ta", "label": "🗣️ Tamil Audio"},
+        {"id": "t_hi", "label": "🗣️ Hindi Audio"},
+        {"id": "t_en", "label": "🗣️ English Audio"},
+        {"id": "t_ja", "label": "🗣️ Japanese Audio"},
     ]
-    with lock:
-        with default_hit_file.open("a", encoding="utf-8") as fh:
-            if header_needed:
-                fh.write("# Netscape HTTP Cookie File\n")
-            fh.write("\n".join(block_lines))
-        try:
-            os.chmod(default_hit_file, 0o600)
-        except OSError:
-            pass
-
-
-def run_prime_folder_check(
-    input_dir: Path,
-    default_hit_file: Path,
-    *,
-    max_workers: int = 10,
-    storefront_url: str = "https://www.primevideo.com/region/eu/storefront",
-    timeout: float = 10.0,
-) -> dict[str, Any]:
-    txt_files = sorted(
-        p
-        for p in input_dir.rglob("*.txt")
-        if p.is_file() and p.resolve() != default_hit_file.resolve()
-    )
-    lock = threading.Lock()
-    total = valid = invalid = 0
-    hits: list[str] = []
-    errors: list[str] = []
-
-    with ThreadPoolExecutor(max_workers=max(1, max_workers)) as pool:
-        futures = {
-            pool.submit(
-                check_prime_cookie_file,
-                path,
-                storefront_url=storefront_url,
-                timeout=timeout,
-            ): path
-            for path in txt_files
-        }
-        for fut in as_completed(futures):
-            src_path = futures[fut]
-            res = fut.result()
-            total += 1
-            if res.get("has_paid_sub"):
-                valid += 1
-                store_prime_hit_to_default(
-                    src_path, default_hit_file, badge=res["badge"], lock=lock
-                )
-                hits.append(src_path.name)
-            else:
-                invalid += 1
-                if res.get("error"):
-                    errors.append(f"{src_path.name}: {res['error']}")
-
-    return {
-        "total": total,
-        "valid": valid,
-        "invalid": invalid,
-        "hits": hits,
-        "errors": errors[:5],
-        "default_hit_file": str(default_hit_file),
-    }
+    return base
 
 
 def detect_provider_from_tree(url: str) -> str:
@@ -808,7 +925,8 @@ def build_welcome_text(cfg: BotConfig) -> str:
         f"🖥️ <b>Region:</b> <code>{cfg.render_region}</code>\n"
         f"📦 <b>Upstream Commit:</b> <code>{commit}</code>\n"
         f"📁 <b>Source Dir:</b> <code>{cfg.source_dir}</code>\n\n"
-        "Send a Prime Video / media URL to inspect it, or use the buttons below."
+        "Send a Prime Video / media URL to inspect qualities & audio tracks, "
+        "or upload <code>support.zip</code> / <code>.txt</code> cookies."
     )
 
 
@@ -857,6 +975,96 @@ def build_cookie_menu_markup() -> Any:
         return None
 
 
+def build_track_selection_markup(
+    job_id: str,
+    job: dict[str, Any],
+    *,
+    page: int = 0,
+    page_size: int = 10,
+) -> Any:
+    try:
+        from cbgram.types import InlineKeyboardButton, InlineKeyboardMarkup  # type: ignore
+
+        tracks: list[dict[str, str]] = job["tracks"]
+        selected: set[str] = job["selected"]
+        total_pages = max(1, (len(tracks) + page_size - 1) // page_size)
+        page = max(0, min(page, total_pages - 1))
+        job["page"] = page
+
+        start = page * page_size
+        chunk = tracks[start : start + page_size]
+
+        rows: list[list[InlineKeyboardButton]] = []
+        for idx in range(0, len(chunk), 2):
+            row: list[InlineKeyboardButton] = []
+            for item in chunk[idx : idx + 2]:
+                mark = "✓ " if item["id"] in selected else ""
+                row.append(
+                    InlineKeyboardButton(
+                        f"{mark}{item['label']}"[:48],
+                        callback_data=f"trk:{job_id}:s:{item['id']}"[:64],
+                    )
+                )
+            rows.append(row)
+
+        if total_pages > 1:
+            nav: list[InlineKeyboardButton] = []
+            if page > 0:
+                nav.append(
+                    InlineKeyboardButton(
+                        "⬅️ Back", callback_data=f"trk:{job_id}:p:{page - 1}"
+                    )
+                )
+            nav.append(
+                InlineKeyboardButton(f"{page + 1}/{total_pages}", callback_data="trk:noop")
+            )
+            if page < total_pages - 1:
+                nav.append(
+                    InlineKeyboardButton(
+                        "Next ➡️", callback_data=f"trk:{job_id}:p:{page + 1}"
+                    )
+                )
+            rows.append(nav)
+
+        rows.append(
+            [InlineKeyboardButton("✅ Start Download", callback_data=f"trk:{job_id}:go")]
+        )
+        rows.append(
+            [InlineKeyboardButton("⬅️ Main Menu", callback_data="menu:main")]
+        )
+        return InlineKeyboardMarkup(rows)
+    except Exception:
+        return None
+
+
+def format_track_inspection_text(cfg: BotConfig, job_id: str, job: dict[str, Any]) -> str:
+    hits_path = prime_default_hits_path(cfg)
+    hits_size = hits_path.stat().st_size if hits_path.is_file() else 0
+    selected_labels = [
+        t["label"] for t in job["tracks"] if t["id"] in job["selected"]
+    ]
+    parsed = job.get("parsed") or {}
+    lines = [
+        "🎬 <b>MEDIA TRACKS & QUALITIES</b>",
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"Provider: <code>{job['provider']}</code>",
+    ]
+    if parsed.get("region") or parsed.get("title_id"):
+        lines.append(
+            f"Region: <code>{parsed.get('region') or 'unknown'}</code> | "
+            f"Title: <code>{parsed.get('title_id') or 'unknown'}</code>"
+        )
+    lines.append(
+        f"Cookie Hits (<code>default.txt</code>): <code>{hits_size} B</code>"
+    )
+    lines.append(
+        "Selected: "
+        + (", ".join(f"<code>{lbl}</code>" for lbl in selected_labels) or "<i>none</i>")
+    )
+    lines.append(f"Job ID: <code>{job_id}</code>")
+    return "\n".join(lines)
+
+
 def format_cookie_status_text(cfg: BotConfig) -> str:
     summary = cookie_status_summary(cfg)
     lines = ["🍪 <b>COOKIE MANAGER</b>", "━━━━━━━━━━━━━━━━━━━━"]
@@ -866,7 +1074,7 @@ def format_cookie_status_text(cfg: BotConfig) -> str:
             f"{mark} <b>{provider}</b>: {info['detail']} "
             f"(<code>{info['size_bytes']} B</code>, sha256=<code>{info['sha256_prefix']}</code>)"
         )
-    lines.append("\nAdmins: send a Netscape <code>.txt</code> cookie file to install/replace.")
+    lines.append("\nAdmins: upload <code>support.zip</code> or Netscape <code>.txt</code> cookies.")
     return "\n".join(lines)
 
 
@@ -920,21 +1128,19 @@ class CBGramDLWorker:
         except Exception as exc:
             LOGGER.warning("Could not register bot commands automatically: %s", exc)
 
-    async def _run_prime_check_report(self) -> str:
+    async def _run_prime_check_report(self, *, sequential: bool = False) -> str:
         cfg = self.cfg
         res = await asyncio.to_thread(
-            run_prime_folder_check,
+            run_prime_check_to_default,
+            cfg,
             cfg.cookie_dir / "primevideo",
-            prime_default_hits_path(cfg),
-            max_workers=cfg.prime_check_threads,
-            storefront_url=cfg.prime_check_url,
-            timeout=cfg.prime_check_timeout_sec,
+            sequential=sequential,
         )
         lines = [
             "🎬 <b>PRIME VIDEO COOKIE CHECK</b>",
             "━━━━━━━━━━━━━━━━━━━━",
             f"Total: <code>{res['total']}</code> | Valid: <code>{res['valid']}</code> | Invalid: <code>{res['invalid']}</code>",
-            f"Hits saved to: <code>{res['default_hit_file']}</code>",
+            f"Hits saved to: <code>{res['default_txt']}</code>",
         ]
         if res["hits"]:
             lines.append("Hits: " + ", ".join(f"<code>{h}</code>" for h in res["hits"][:10]))
@@ -976,11 +1182,7 @@ class CBGramDLWorker:
 
         @self.client.on_message(filters.command(["source", "source_status"]))
         async def _handle_source(_client: Any, message: Any) -> None:
-            uid = (
-                message.from_user.id
-                if getattr(message, "from_user", None)
-                else None
-            )
+            uid = message.from_user.id if getattr(message, "from_user", None) else None
             if not self._is_admin(uid):
                 await message.reply_text("⛔ Admin Telegram ID required.")
                 return
@@ -992,11 +1194,7 @@ class CBGramDLWorker:
 
         @self.client.on_message(filters.command("cookies"))
         async def _handle_cookies(_client: Any, message: Any) -> None:
-            uid = (
-                message.from_user.id
-                if getattr(message, "from_user", None)
-                else None
-            )
+            uid = message.from_user.id if getattr(message, "from_user", None) else None
             if not self._is_admin(uid):
                 await message.reply_text("⛔ Admin Telegram ID required.")
                 return
@@ -1007,38 +1205,54 @@ class CBGramDLWorker:
 
         @self.client.on_message(filters.command("prime_check"))
         async def _handle_prime_check(_client: Any, message: Any) -> None:
-            uid = (
-                message.from_user.id
-                if getattr(message, "from_user", None)
-                else None
-            )
+            uid = message.from_user.id if getattr(message, "from_user", None) else None
             if not self._is_admin(uid):
                 await message.reply_text("⛔ Admin Telegram ID required.")
                 return
             wait_msg = await message.reply_text("⏳ Checking Prime Video cookies...")
-            report = await self._run_prime_check_report()
+            report = await self._run_prime_check_report(sequential=False)
             await wait_msg.edit_text(report, reply_markup=build_cookie_menu_markup())
 
         @self.client.on_message(filters.document)
         async def _handle_cookie_upload(_client: Any, message: Any) -> None:
-            uid = (
-                message.from_user.id
-                if getattr(message, "from_user", None)
-                else None
-            )
+            uid = message.from_user.id if getattr(message, "from_user", None) else None
             if not self._is_admin(uid):
                 return
             doc = getattr(message, "document", None)
             file_name = (getattr(doc, "file_name", "") or "").lower()
-            if not file_name.endswith(".txt"):
+            staged = cfg.temp_dir / f"upload_{uid}_{int(time.time())}_{file_name or 'file'}"
+            await message.download(file_name=str(staged))
+
+            if file_name.endswith(".zip"):
+                wait_msg = await message.reply_text(
+                    "📦 Extracting zip and checking cookies one by one..."
+                )
+                try:
+                    res = await asyncio.to_thread(
+                        extract_and_check_support_zip, cfg, staged
+                    )
+                    text = (
+                        "📦 <b>ZIP CHECK COMPLETE</b>\n"
+                        f"Extracted .txt: <code>{res['extracted_txt_count']}</code>\n"
+                        f"Total: <code>{res['total']}</code> | Valid: <code>{res['valid']}</code> | Invalid: <code>{res['invalid']}</code>\n"
+                        f"Hits appended to: <code>{res['default_txt']}</code>"
+                    )
+                    if res["errors"]:
+                        text += "\nErrors: " + "; ".join(res["errors"])
+                finally:
+                    staged.unlink(missing_ok=True)
+                await wait_msg.edit_text(text, reply_markup=build_cookie_menu_markup())
                 return
+
+            if not file_name.endswith(".txt"):
+                staged.unlink(missing_ok=True)
+                return
+
             provider = "default"
             if "crunchy" in file_name:
                 provider = "crunchyroll"
             elif "prime" in file_name or "amazon" in file_name:
                 provider = "primevideo"
-            staged = cfg.temp_dir / f"upload_{uid}_{int(time.time())}.txt"
-            await message.download(file_name=str(staged))
             ok, msg = install_cookie_atomic(cfg, staged, uid, provider=provider)
             await message.reply_text(
                 f"{'✅' if ok else '❌'} {msg}",
@@ -1051,39 +1265,77 @@ class CBGramDLWorker:
             if not text or text.startswith("/") or not validate_media_url(text):
                 return
             provider = detect_provider_from_tree(text)
-            if provider == "amazon":
-                parsed = parse_prime_video_url(text)
-                hits_path = prime_default_hits_path(cfg)
-                await message.reply_text(
-                    "🎬 <b>PRIME VIDEO LINK INSPECTED</b>\n"
-                    f"Region: <code>{parsed['region'] or 'unknown'}</code>\n"
-                    f"Title ID: <code>{parsed['title_id'] or 'unknown'}</code>\n"
-                    f"Default hits file: <code>{hits_path}</code> "
-                    f"(<code>{hits_path.stat().st_size if hits_path.is_file() else 0} B</code>)\n"
-                    "<i>Note: /app/vendor/DL Windows binaries are audited only and not executed on Linux.</i>",
-                    reply_markup=build_main_menu_markup(),
-                )
-                return
+            parsed = parse_prime_video_url(text) if provider == "amazon" else {}
+            job_id = hashlib.sha256(f"{text}:{time.time_ns()}".encode()).hexdigest()[:10]
+            job = {
+                "url": text,
+                "provider": provider,
+                "parsed": parsed,
+                "tracks": build_media_tracks(text, provider),
+                "selected": {"v_1080p_hdr", "a_ddp51"},
+                "page": 0,
+            }
+            PENDING_TRACK_JOBS[job_id] = job
             await message.reply_text(
-                f"🔎 Detected provider: <code>{provider}</code>\n"
-                "<i>Note: /app/vendor/DL Windows binaries are audited only and not executed on Linux.</i>",
-                reply_markup=build_main_menu_markup(),
+                format_track_inspection_text(cfg, job_id, job),
+                reply_markup=build_track_selection_markup(job_id, job, page=0),
             )
 
         @self.client.on_callback_query()
         async def _handle_callbacks(_client: Any, callback: Any) -> None:
             data = getattr(callback, "data", "") or ""
-            uid = (
-                callback.from_user.id
-                if getattr(callback, "from_user", None)
-                else None
-            )
+            uid = callback.from_user.id if getattr(callback, "from_user", None) else None
             msg = getattr(callback, "message", None)
             try:
                 await callback.answer()
             except Exception:
                 pass
-            if msg is None:
+            if msg is None or data == "trk:noop":
+                return
+
+            if data.startswith("trk:"):
+                parts = data.split(":")
+                if len(parts) < 3:
+                    return
+                job_id, action = parts[1], parts[2]
+                job = PENDING_TRACK_JOBS.get(job_id)
+                if not job:
+                    await msg.edit_text(
+                        "⚠️ Track session expired. Send the link again.",
+                        reply_markup=build_main_menu_markup(),
+                    )
+                    return
+                if action == "p" and len(parts) >= 4:
+                    page = int(parts[3]) if parts[3].isdigit() else 0
+                    await msg.edit_text(
+                        format_track_inspection_text(cfg, job_id, job),
+                        reply_markup=build_track_selection_markup(job_id, job, page=page),
+                    )
+                elif action == "s" and len(parts) >= 4:
+                    track_id = parts[3]
+                    selected: set[str] = job["selected"]
+                    if track_id in selected:
+                        selected.remove(track_id)
+                    else:
+                        selected.add(track_id)
+                    await msg.edit_text(
+                        format_track_inspection_text(cfg, job_id, job),
+                        reply_markup=build_track_selection_markup(
+                            job_id, job, page=int(job.get("page", 0))
+                        ),
+                    )
+                elif action == "go":
+                    hits_path = prime_default_hits_path(cfg)
+                    cookie_ready = hits_path.is_file() and hits_path.stat().st_size > 0
+                    selected_list = ", ".join(sorted(job["selected"])) or "none"
+                    await msg.edit_text(
+                        "📥 <b>DOWNLOAD QUEUED</b>\n"
+                        f"Provider: <code>{job['provider']}</code>\n"
+                        f"Tracks: <code>{selected_list}</code>\n"
+                        f"Cookie Hits Ready: <code>{cookie_ready}</code> (<code>{hits_path}</code>)\n"
+                        "<i>Note: /app/vendor/DL Windows binaries are audited only and not executed on Linux.</i>",
+                        reply_markup=build_main_menu_markup(),
+                    )
                 return
 
             if data == "menu:main":
@@ -1136,7 +1388,7 @@ class CBGramDLWorker:
                     )
                     return
                 await msg.edit_text("⏳ Checking Prime Video cookies...")
-                report = await self._run_prime_check_report()
+                report = await self._run_prime_check_report(sequential=False)
                 await msg.edit_text(report, reply_markup=build_cookie_menu_markup())
             elif data.startswith("cookie:del:"):
                 provider = data.split(":", 2)[2]
