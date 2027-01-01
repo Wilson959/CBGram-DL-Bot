@@ -129,5 +129,6 @@ RUN mkdir -p \
         /app/data/sessions
 
 COPY bot.py /app/bot.py
+RUN python -m py_compile /app/bot.py
 
 CMD ["python", "/app/bot.py"]
