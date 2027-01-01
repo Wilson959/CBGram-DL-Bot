@@ -59,6 +59,13 @@ if pyproject.is_file():
         pyproject.read_text(encoding="utf-8", errors="ignore"), encoding="utf-8"
     )
 
+devices_dir = src / "fuckdl" / "devices"
+device_files = (
+    sorted(str(p.relative_to(devices_dir)) for p in devices_dir.rglob("*") if p.is_file())
+    if devices_dir.is_dir()
+    else []
+)
+
 missing_dirs = [d for d in expected_dirs if not (src / d).is_dir()]
 missing_files = [f for f in expected_files if not (src / f).is_file()]
 
@@ -68,6 +75,8 @@ report = {
     "installed_utc": os.environ.get("INSTALLED_UTC_ENV", ""),
     "missing_dirs": missing_dirs,
     "missing_files": missing_files,
+    "fuckdl_devices_count": len(device_files),
+    "fuckdl_devices_files": device_files,
     "windows_only_artifacts": {
         "bat_script_count": len(bat_scripts),
         "has_binaries_dir": (src / "binaries").is_dir(),
@@ -82,7 +91,8 @@ PY
 
 COPY requirements.txt /build/requirements.txt
 RUN python -m pip install --upgrade pip \
-    && pip install --no-cache-dir --force-reinstall --prefix=/install -r /build/requirements.txt
+    && pip install --no-cache-dir --force-reinstall --prefix=/install -r /build/requirements.txt \
+    && pip install --no-cache-dir --prefix=/install "yt-dlp>=2026.01.01"
 
 
 FROM python:3.12-slim AS runtime
@@ -101,6 +111,7 @@ WORKDIR /app
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ffmpeg \
+        aria2 \
         git \
         git-lfs \
         ca-certificates \
@@ -131,6 +142,7 @@ RUN mkdir -p \
 
 COPY bot.py /app/bot.py
 RUN python -m py_compile /app/bot.py \
-    && python -c "import requests, cbgram; print('deps_ok:', requests.__version__)"
+    && python -c "import requests, cbgram, yt_dlp; print('deps_ok:', requests.__version__, yt_dlp.version.__version__)" \
+    && which ffmpeg aria2c yt-dlp
 
 CMD ["python", "/app/bot.py"]
