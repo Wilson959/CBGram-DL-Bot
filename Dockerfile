@@ -29,8 +29,9 @@ RUN mkdir -p /app/vendor /app/data/source \
     && printf "repo=%s\nbranch=%s\ncommit=%s\ninstalled_utc=%s\n" \
         "${UPSTREAM_REPOSITORY}" "${UPSTREAM_BRANCH}" "${COMMIT_HASH}" "${INSTALLED_UTC}" \
         > /app/data/source/diagnostics.txt \
-    && python - <<'PY'
+    && UPSTREAM_COMMIT_HASH="${COMMIT_HASH}" INSTALLED_UTC_ENV="${INSTALLED_UTC}" python - <<'PY'
 import json
+import os
 from pathlib import Path
 
 src = Path("/app/vendor/DL")
@@ -62,11 +63,9 @@ missing_dirs = [d for d in expected_dirs if not (src / d).is_dir()]
 missing_files = [f for f in expected_files if not (src / f).is_file()]
 
 report = {
-    "repository": "https://github.com/Wilson959/DL",
-    "commit": (src / "commit.txt").read_text(encoding="utf-8").strip()
-    if (src / "commit.txt").is_file()
-    else Path("/app/data/source/commit.txt").read_text(encoding="utf-8").strip(),
-    "installed_utc": INSTALLED_UTC if "INSTALLED_UTC" in locals() else "",
+    "repository": os.environ.get("UPSTREAM_REPOSITORY", "https://github.com/Wilson959/DL"),
+    "commit": os.environ.get("UPSTREAM_COMMIT_HASH", ""),
+    "installed_utc": os.environ.get("INSTALLED_UTC_ENV", ""),
     "missing_dirs": missing_dirs,
     "missing_files": missing_files,
     "windows_only_artifacts": {
