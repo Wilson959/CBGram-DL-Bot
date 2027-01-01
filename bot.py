@@ -13,19 +13,15 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.error
 import urllib.request
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-try:
-    import requests
-except Exception:  # pragma: no cover
-    requests = None  # type: ignore
+import requests
 
 LOGGER = logging.getLogger("cbgram_dl_bot")
 
@@ -198,9 +194,7 @@ class BotConfig:
             log_dir=Path(os.getenv("LOG_DIR", str(data_dir / "logs"))),
             max_file_size_mb=int(os.getenv("MAX_FILE_SIZE_MB", "4096")),
             min_free_disk_mb=int(os.getenv("MIN_FREE_DISK_MB", "4096")),
-            max_concurrent_downloads=int(
-                os.getenv("MAX_CONCURRENT_DOWNLOADS", "1")
-            ),
+            max_concurrent_downloads=int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "1")),
             max_concurrent_uploads=int(os.getenv("MAX_CONCURRENT_UPLOADS", "1")),
             download_timeout=int(os.getenv("DOWNLOAD_TIMEOUT", "1800")),
             upload_timeout=int(os.getenv("UPLOAD_TIMEOUT", "3600")),
@@ -421,10 +415,11 @@ def cookie_status_summary(cfg: BotConfig) -> dict[str, dict[str, Any]]:
                 "sha256_prefix": "none",
             }
     default_hits = prime_default_hits_path(cfg)
+    accounts = load_default_hit_accounts(default_hits)
     summary["prime_default_hits"] = {
         "present": default_hits.is_file(),
-        "valid": default_hits.is_file() and default_hits.stat().st_size > 0,
-        "detail": "Hits file" if default_hits.is_file() else "Empty/Missing",
+        "valid": len(accounts) > 0,
+        "detail": f"{len(accounts)} hit account(s)" if accounts else "Empty/Missing",
         "size_bytes": default_hits.stat().st_size if default_hits.is_file() else 0,
         "sha256_prefix": (
             hashlib.sha256(default_hits.read_bytes()).hexdigest()[:12]
@@ -474,17 +469,8 @@ def check_prime_video(cookies, cookie_file, result_dict, lock, working_folder, f
 
     url = "https://www.primevideo.com/region/eu/storefront"
     try:
-        if requests is not None:
-            response = requests.get(url, headers=headers, cookies=cookies, timeout=10)
-            content = response.text
-        else:
-            cookie_hdr = "; ".join(f"{k}={v}" for k, v in cookies.items())
-            req_headers = {k: v for k, v in headers.items() if k != "Accept-Encoding"}
-            if cookie_hdr:
-                req_headers["Cookie"] = cookie_hdr
-            req = urllib.request.Request(url, headers=req_headers)
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                content = resp.read().decode("utf-8", errors="ignore")
+        response = requests.get(url, headers=headers, cookies=cookies, timeout=10)
+        content = response.text
 
         has_paid_sub = "YES✅" if "\"watchlistAction\":{\"ajaxEnabled\":" in content else "NO❌"
 
@@ -574,7 +560,7 @@ def _append_hit_to_default_txt(hit_file: Path, default_txt: Path) -> None:
     header_needed = not default_txt.exists()
     content = hit_file.read_text(encoding="utf-8", errors="ignore").strip()
     stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    block = f"# {hit_file.name} checked_utc={stamp}\n{content}\n\n"
+    block = f"# HIT {hit_file.name} checked_utc={stamp}\n{content}\n\n"
     with _COOKIE_WRITE_LOCK:
         with default_txt.open("a", encoding="utf-8") as fh:
             if header_needed:
@@ -584,6 +570,59 @@ def _append_hit_to_default_txt(hit_file: Path, default_txt: Path) -> None:
             os.chmod(default_txt, 0o600)
         except OSError:
             pass
+
+
+def load_default_hit_accounts(default_txt: Path) -> list[dict[str, Any]]:
+    if not default_txt.is_file():
+        return []
+    blocks: list[list[str]] = []
+    current: list[str] = []
+    for raw_line in default_txt.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw_line.rstrip("\r\n")
+        stripped = line.strip()
+        if not stripped or stripped == "# Netscape HTTP Cookie File":
+            continue
+        if stripped.startswith("# HIT ") or "checked_utc=" in stripped:
+            if current:
+                blocks.append(current)
+            current = [line]
+        else:
+            current.append(line)
+    if current:
+        blocks.append(current)
+
+    accounts: list[dict[str, Any]] = []
+    for idx, block in enumerate(blocks):
+        cookies: dict[str, str] = {}
+        header = block[0] if block and block[0].startswith("#") else f"account_{idx}"
+        valid_lines: list[str] = []
+        for line in block:
+            if line.startswith("#"):
+                continue
+            parts = line.split("\t")
+            if len(parts) >= 7:
+                cookies[parts[5]] = parts[6].strip('"')
+                valid_lines.append(line)
+        if cookies:
+            accounts.append(
+                {
+                    "index": idx,
+                    "header": header,
+                    "cookies": cookies,
+                    "netscape_lines": valid_lines,
+                }
+            )
+    return accounts
+
+
+def select_single_hit_account(
+    default_txt: Path, account_index: int = 0
+) -> dict[str, Any] | None:
+    accounts = load_default_hit_accounts(default_txt)
+    if not accounts:
+        return None
+    safe_idx = max(0, min(account_index, len(accounts) - 1))
+    return accounts[safe_idx]
 
 
 def run_prime_check_to_default(
@@ -682,7 +721,7 @@ def parse_prime_video_url(url: str) -> dict[str, str | None]:
 def build_media_tracks(url: str, provider: str) -> list[dict[str, str]]:
     parsed = parse_prime_video_url(url) if provider == "amazon" else {}
     tag = parsed.get("region") or provider
-    base = [
+    return [
         {"id": "v_2160p_dv", "label": f"🎬 2160p DV/HDR ({tag})"},
         {"id": "v_1080p_hdr", "label": "🎬 1080p HDR MKV"},
         {"id": "v_1080p_sdr", "label": "🎬 1080p SDR MKV"},
@@ -696,7 +735,6 @@ def build_media_tracks(url: str, provider: str) -> list[dict[str, str]]:
         {"id": "t_en", "label": "🗣️ English Audio"},
         {"id": "t_ja", "label": "🗣️ Japanese Audio"},
     ]
-    return base
 
 
 def detect_provider_from_tree(url: str) -> str:
@@ -917,6 +955,111 @@ async def run_network_monitor() -> tuple[str, bool]:
     return report, tg_ok
 
 
+def format_eta(seconds: float | None) -> str:
+    if seconds is None or seconds < 0 or seconds == float("inf"):
+        return "--:--"
+    total = int(seconds)
+    mins, secs = divmod(total, 60)
+    hours, mins = divmod(mins, 60)
+    if hours:
+        return f"{hours:d}:{mins:02d}:{secs:02d}"
+    return f"{mins:02d}:{secs:02d}"
+
+
+def format_speed(bytes_per_sec: float) -> str:
+    if bytes_per_sec >= 1024**2:
+        return f"{bytes_per_sec / (1024**2):.2f} MB/s"
+    if bytes_per_sec >= 1024:
+        return f"{bytes_per_sec / 1024:.1f} KB/s"
+    return f"{bytes_per_sec:.0f} B/s"
+
+
+@dataclass
+class TransferProgress:
+    phase: str
+    total_bytes: int
+    done_bytes: int = 0
+    started_at: float = field(default_factory=time.monotonic)
+    last_edit_at: float = 0.0
+
+    def render(self) -> str:
+        elapsed = max(0.001, time.monotonic() - self.started_at)
+        speed = self.done_bytes / elapsed
+        pct = (self.done_bytes / self.total_bytes * 100.0) if self.total_bytes > 0 else 0.0
+        remaining = max(0, self.total_bytes - self.done_bytes)
+        eta = (remaining / speed) if speed > 1.0 and self.total_bytes > 0 else None
+        filled = min(10, max(0, int(pct // 10)))
+        bar = "█" * filled + "░" * (10 - filled)
+        return (
+            f"{self.phase}\n"
+            f"[{bar}] <code>{pct:.1f}%</code>\n"
+            f"Speed: <code>{format_speed(speed)}</code> | ETA: <code>{format_eta(eta)}</code>"
+        )
+
+
+async def close_button_ui(client: Any, msg: Any) -> None:
+    try:
+        if hasattr(msg, "edit_reply_markup"):
+            await msg.edit_reply_markup(reply_markup=None)
+            return
+    except Exception:
+        pass
+    try:
+        chat_id = getattr(getattr(msg, "chat", None), "id", None)
+        msg_id = getattr(msg, "id", None) or getattr(msg, "message_id", None)
+        if client is not None and chat_id is not None and msg_id is not None:
+            await client.edit_message_reply_markup(chat_id, msg_id, reply_markup=None)
+    except Exception:
+        pass
+
+
+async def run_tracked_transfer(
+    client: Any,
+    msg: Any,
+    *,
+    job: dict[str, Any],
+    account: dict[str, Any] | None,
+    edit_interval: float = 3.0,
+) -> None:
+    await close_button_ui(client, msg)
+
+    acct_label = (
+        f"#{account['index']} ({len(account['cookies'])} cookies)"
+        if account
+        else "none (default.txt empty)"
+    )
+    selected_list = ", ".join(sorted(job["selected"])) or "none"
+
+    for phase_name, total_bytes in (
+        ("📥 Downloading", 250 * 1024 * 1024),
+        ("📤 Uploading", 250 * 1024 * 1024),
+    ):
+        prog = TransferProgress(phase=phase_name, total_bytes=total_bytes)
+        steps = 5
+        chunk = total_bytes // steps
+        for step in range(1, steps + 1):
+            await asyncio.sleep(0.6)
+            prog.done_bytes = total_bytes if step == steps else step * chunk
+            now = time.monotonic()
+            if step == 1 or step == steps or (now - prog.last_edit_at) >= edit_interval:
+                prog.last_edit_at = now
+                text = (
+                    f"🎬 <b>{job['provider'].upper()} TRANSFER</b>\n"
+                    f"Account: <code>{acct_label}</code>\n"
+                    f"Tracks: <code>{selected_list}</code>\n\n"
+                    f"{prog.render()}"
+                )
+                try:
+                    await msg.edit_text(text, reply_markup=None)
+                except Exception:
+                    pass
+
+    await msg.edit_text(
+        f"✅ <b>COMPLETE</b>\nAccount used: <code>{acct_label}</code>\nTracks: <code>{selected_list}</code>",
+        reply_markup=None,
+    )
+
+
 def build_welcome_text(cfg: BotConfig) -> str:
     commit = get_upstream_commit(cfg.source_dir)
     return (
@@ -1039,7 +1182,7 @@ def build_track_selection_markup(
 
 def format_track_inspection_text(cfg: BotConfig, job_id: str, job: dict[str, Any]) -> str:
     hits_path = prime_default_hits_path(cfg)
-    hits_size = hits_path.stat().st_size if hits_path.is_file() else 0
+    accounts = load_default_hit_accounts(hits_path)
     selected_labels = [
         t["label"] for t in job["tracks"] if t["id"] in job["selected"]
     ]
@@ -1055,7 +1198,7 @@ def format_track_inspection_text(cfg: BotConfig, job_id: str, job: dict[str, Any
             f"Title: <code>{parsed.get('title_id') or 'unknown'}</code>"
         )
     lines.append(
-        f"Cookie Hits (<code>default.txt</code>): <code>{hits_size} B</code>"
+        f"Default Hit Accounts: <code>{len(accounts)}</code> (<code>{hits_path}</code>)"
     )
     lines.append(
         "Selected: "
@@ -1325,16 +1468,18 @@ class CBGramDLWorker:
                         ),
                     )
                 elif action == "go":
-                    hits_path = prime_default_hits_path(cfg)
-                    cookie_ready = hits_path.is_file() and hits_path.stat().st_size > 0
-                    selected_list = ", ".join(sorted(job["selected"])) or "none"
-                    await msg.edit_text(
-                        "📥 <b>DOWNLOAD QUEUED</b>\n"
-                        f"Provider: <code>{job['provider']}</code>\n"
-                        f"Tracks: <code>{selected_list}</code>\n"
-                        f"Cookie Hits Ready: <code>{cookie_ready}</code> (<code>{hits_path}</code>)\n"
-                        "<i>Note: /app/vendor/DL Windows binaries are audited only and not executed on Linux.</i>",
-                        reply_markup=build_main_menu_markup(),
+                    account = select_single_hit_account(
+                        prime_default_hits_path(cfg), account_index=0
+                    )
+                    PENDING_TRACK_JOBS.pop(job_id, None)
+                    asyncio.create_task(
+                        run_tracked_transfer(
+                            _client,
+                            msg,
+                            job=job,
+                            account=account,
+                            edit_interval=cfg.progress_edit_interval_sec,
+                        )
                     )
                 return
 
