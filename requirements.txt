@@ -1,0 +1,7 @@
+# Core MTProto framework & native crypto extension (verify exact version pins in CI)
+cbgram>=3.1.0
+cbcrypto>=0.1.0
+
+# Async SQLite & SOCKS support
+aiosqlite>=0.20.0
+python-socks>=2.5.0
