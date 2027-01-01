@@ -1072,3 +1072,181 @@ class CBGramDLWorker:
 
         @self.client.on_callback_query()
         async def _handle_callbacks(_client: Any, callback: Any) -> None:
+            data = getattr(callback, "data", "") or ""
+            uid = (
+                callback.from_user.id
+                if getattr(callback, "from_user", None)
+                else None
+            )
+            msg = getattr(callback, "message", None)
+            try:
+                await callback.answer()
+            except Exception:
+                pass
+            if msg is None:
+                return
+
+            if data == "menu:main":
+                await msg.edit_text(
+                    build_welcome_text(cfg),
+                    reply_markup=build_main_menu_markup(),
+                )
+            elif data == "menu:help":
+                lines = ["❓ <b>COMMANDS</b>", "━━━━━━━━━━━━━━━━━━━━"]
+                for cmd, desc in BOT_COMMANDS:
+                    lines.append(f"/{cmd} — {desc}")
+                await msg.edit_text(
+                    "\n".join(lines), reply_markup=build_main_menu_markup()
+                )
+            elif data == "menu:status":
+                net_report, tg_ok = await run_network_monitor()
+                diag = collect_diagnostics(cfg)
+                await msg.edit_text(
+                    f"<pre>{format_startup_banner(diag, tg_ok)}</pre>\n\n<pre>{net_report}</pre>",
+                    reply_markup=build_main_menu_markup(),
+                )
+            elif data == "menu:source":
+                if not self._is_admin(uid):
+                    await msg.edit_text(
+                        "⛔ Admin Telegram ID required.",
+                        reply_markup=build_main_menu_markup(),
+                    )
+                    return
+                report = get_source_report(cfg)
+                await msg.edit_text(
+                    f"📦 <b>UPSTREAM SOURCE REPORT</b>\n<pre>{json.dumps(report, indent=2)}</pre>",
+                    reply_markup=build_main_menu_markup(),
+                )
+            elif data in ("menu:cookies", "cookie:status"):
+                if not self._is_admin(uid):
+                    await msg.edit_text(
+                        "⛔ Admin Telegram ID required.",
+                        reply_markup=build_main_menu_markup(),
+                    )
+                    return
+                await msg.edit_text(
+                    format_cookie_status_text(cfg),
+                    reply_markup=build_cookie_menu_markup(),
+                )
+            elif data == "prime:check":
+                if not self._is_admin(uid):
+                    await msg.edit_text(
+                        "⛔ Admin Telegram ID required.",
+                        reply_markup=build_main_menu_markup(),
+                    )
+                    return
+                await msg.edit_text("⏳ Checking Prime Video cookies...")
+                report = await self._run_prime_check_report()
+                await msg.edit_text(report, reply_markup=build_cookie_menu_markup())
+            elif data.startswith("cookie:del:"):
+                provider = data.split(":", 2)[2]
+                ok, text = delete_cookie(cfg, uid or 0, provider=provider)
+                await msg.edit_text(
+                    f"{'✅' if ok else '❌'} {text}\n\n{format_cookie_status_text(cfg)}",
+                    reply_markup=build_cookie_menu_markup(),
+                )
+            elif data in ("menu:download", "menu:crunchyroll", "menu:primevideo"):
+                await msg.edit_text(
+                    "📥 Send a supported media URL (for example a Prime Video detail URL).\n"
+                    "<i>Note: Windows-only upstream .bat/binaries in /app/vendor/DL "
+                    "are audited and not executed on Linux.</i>",
+                    reply_markup=build_main_menu_markup(),
+                )
+            else:
+                await msg.edit_text(
+                    build_welcome_text(cfg),
+                    reply_markup=build_main_menu_markup(),
+                )
+
+    async def _start_client_with_fallback(self) -> None:
+        cleaned_session = _clean_session_string(self.cfg.session_string)
+        self.client = self._build_client(include_session_string=True)
+        self._register_handlers()
+
+        try:
+            if hasattr(self.client, "start"):
+                await self.client.start()
+            elif hasattr(self.client, "connect"):
+                await self.client.connect()
+            return
+        except ValueError as exc:
+            if not cleaned_session or "corrupted" not in str(exc).lower():
+                raise
+            LOGGER.warning(
+                "TELEGRAM_SESSION_STRING failed integrity check; falling back to bot_token + disk session."
+            )
+
+        await self._stop_client_quietly()
+        self.client = self._build_client(include_session_string=False)
+        self._register_handlers()
+        if hasattr(self.client, "start"):
+            await self.client.start()
+        elif hasattr(self.client, "connect"):
+            await self.client.connect()
+
+    async def start(self) -> None:
+        ensure_directories(self.cfg)
+        self.db = init_sqlite(self.cfg.database_path)
+        net_report, tg_ok = await run_network_monitor()
+        diag = collect_diagnostics(self.cfg)
+        LOGGER.info("\n%s", format_startup_banner(diag, tg_ok))
+        LOGGER.info("\n%s", net_report)
+        LOGGER.info("Source report: %s", json.dumps(get_source_report(self.cfg)))
+
+        if not self.cfg.bot_token or not self.cfg.api_id or not self.cfg.api_hash:
+            LOGGER.warning(
+                "BOT_TOKEN, API_ID, or API_HASH missing; idling in diagnostics mode."
+            )
+            await self.stop_event.wait()
+            return
+
+        await self._start_client_with_fallback()
+        await self._register_bot_commands()
+        LOGGER.info("CBGram worker started and listening for updates.")
+        await self.stop_event.wait()
+
+    async def _stop_client_quietly(self) -> None:
+        if self.client is None:
+            return
+        for method_name in ("stop", "disconnect", "close"):
+            method = getattr(self.client, method_name, None)
+            if callable(method):
+                try:
+                    res = method()
+                    if asyncio.iscoroutine(res):
+                        await res
+                except Exception:
+                    pass
+                break
+        self.client = None
+
+    async def shutdown(self) -> None:
+        self.stop_event.set()
+        await self._stop_client_quietly()
+        if self.db is not None:
+            self.db.close()
+            self.db = None
+        LOGGER.info("CBGram worker shut down cleanly.")
+
+
+async def main() -> None:
+    cfg = BotConfig.from_env()
+    logging.basicConfig(
+        level=getattr(logging, cfg.log_level, logging.INFO),
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+    worker = CBGramDLWorker(cfg)
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, worker.stop_event.set)
+        except NotImplementedError:
+            pass
+    try:
+        await worker.start()
+    finally:
+        await worker.shutdown()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
